@@ -148,13 +148,8 @@
   }
   function leave() {
     window.close();
-    // Naršyklės dažniausiai leidžia užsidaryti tik skirtukui, kurį atidarė kita svetainė.
-    setTimeout(() => {
-      state = 'idle'; rocks = []; shots = []; gifts = []; dust = [];
-      show('Iki pasimatymo!', matchMedia('(pointer: coarse)').matches ? 'Skirtuką galite uždaryti naršyklės skirtukų lange.'
-        : 'Skirtuką uždarysite paspaudę ' + (/Mac/.test(navigator.platform) ? '⌘ W' : 'Ctrl + W') + '.', 'Dar pažaisti');
-      $('exit').hidden = true;
-    }, 250);
+    // Jei naršyklė neleidžia uždaryti skirtuko, iš karto išeinama į kitą puslapį.
+    setTimeout(() => location.replace('https://www.google.lt/'), 80);
   }
 
   // ---------- žaidimo eiga ----------

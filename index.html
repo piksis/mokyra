@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="lt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Svetainė dar kuriama</title>
+<meta name="description" content="Svetainė dar kuriama.">
+<style>
+  :root { --bg:#eef1f4; --ink:#2b2f3a; --red:#d93a22; }
+  * { box-sizing:border-box; margin:0; }
+  html, body { height:100%; overflow:hidden; background:var(--bg); color:var(--ink);
+    font-family:system-ui,"Segoe UI",Roboto,Arial,sans-serif; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; touch-action:none; }
+  [hidden] { display:none !important; }
+
+  #panel { position:fixed; inset:0; padding:16px; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; text-align:center; }
+  h1 { font-size:clamp(2.5rem,min(13vw,18vh),7rem); font-weight:800; line-height:1; letter-spacing:-.035em; text-wrap:balance; }
+  .result h1 { font-size:clamp(1.7rem,6vmin,2.6rem); letter-spacing:-.02em; }
+  #msg { margin:.9em 0 .8em; font-size:clamp(1.15rem,2.6vmin + .4rem,1.7rem); line-height:1.35; text-wrap:balance; }
+  .row { display:flex; gap:14px; justify-content:center; }
+  button { font:inherit; font-weight:700; font-size:1.15rem; cursor:pointer; min-height:52px; padding:0 32px;
+    border:3px solid var(--ink); border-radius:0; background:var(--bg); color:var(--ink); }
+  button.main { background:var(--red); border-color:var(--red); color:#fff; }
+  button:hover { background:var(--ink); border-color:var(--ink); color:#fff; }
+  button:focus-visible { outline:3px solid var(--red); outline-offset:4px; }
+
+  #hud { position:fixed; top:12px; right:12px; display:flex; gap:8px; }
+  #hud button { font-size:.95rem; min-height:44px; padding:0 14px; border-width:2px; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Žaidimas: skraidykite lėktuvėliu ir šaudykite į skriejančias uolas."></canvas>
+
+<div id="hud" hidden><button id="mute">Garsas: yra</button><button id="quit">Išeiti</button></div>
+
+<main id="panel">
+  <h1 id="title">Svetainė dar kuriama</h1>
+  <p id="msg" aria-live="polite">O iki to laiko galite</p>
+  <div class="row"><button id="play" class="main">Žaisti</button><button id="exit">Išeiti</button></div>
+</main>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const cv = $('c'), g = cv.getContext('2d');
+  const INK = '#2b2f3a', RED = '#d93a22', GREY = '#c3cad3', MID = '#7d8694';
+  const rnd = (a, b) => a + Math.random()*(b-a);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  // ---------- pikselių piešinėliai ----------
+  function sprite(rows, colors) {
+    const s = document.createElement('canvas');
+    s.width = Math.max(...rows.map(r => r.length)); s.height = rows.length;
+    const q = s.getContext('2d');
+    rows.forEach((r, y) => [...r].forEach((ch, x) => { if (colors[ch]) { q.fillStyle = colors[ch]; q.fillRect(x, y, 1, 1); } }));
+    return s;
+  }
+  const PAL = {'#':RED, 'd':INK, 'w':'#bfe0ee', 'g':GREY, 'm':MID, 'o':'#f2a51f', 'l':'#fff'};
+  const PLANE = sprite([
+    '##......ddd.....',
+    '###....dwwwd....',
+    '####..dwwwwd....',
+    '##############d.',
+    '###############d',
+    '.##dddddd#####d.',
+    '...ddddddd##....',
+    '.....dddddd.....'], PAL);
+  const HEART = sprite(['.#.#.','#####','#####','.###.','..#..'], PAL);
+  const CLOUD = sprite(['.....ggggg........','..ggggggggggg.....','.gggggggggggggggg.','gggggggggggggggggg'], PAL);
+  const TRIPLE = sprite(['ooooooooo','olllllllo','oddl.lllo','ollllddlo','oddl.lllo','olllllllo','ooooooooo'].map(r => r.replace('.', 'l')), PAL);
+  const LIFE = sprite(['ooooooooo','olllllllo','ol#l#lllo'.replace('ol#l#lllo','oll#l#llo'),'ol#####lo','oll###llo','olll#lllo','ooooooooo'], PAL);
+
+  function rockSprite(n) {
+    const a = Array.from({length:7}, () => rnd(.78, 1.04)), c = (n-1)/2, rows = [];
+    for (let y = 0; y < n; y++) {
+      let r = '';
+      for (let x = 0; x < n; x++) {
+        const dx = x-c, dy = y-c, t = (Math.atan2(dy, dx)/Math.PI/2 + 1) % 1 * 7, i = Math.floor(t);
+        const lim = (a[i%7] + (a[(i+1)%7]-a[i%7])*(t-i)) * n/2, d = Math.hypot(dx, dy);
+        r += d > lim ? '.' : (dx+dy < -n*.22 ? 'm' : 'd');
+      }
+      rows.push(r);
+    }
+    return sprite(rows, PAL);
+  }
+  const SIZES = [null, {n:6, hp:1, pts:10}, {n:11, hp:2, pts:20}, {n:17, hp:4, pts:40}];
+
+  // ---------- būsena ----------
+  let W, H, P, floorY;
+  let state = 'idle', t = 0, last = 0, scroll = 0;
+  let ship, rocks = [], shots = [], dust = [], gifts = [], clouds = [];
+  let score, lives, cool, spawnIn, giftIn, triple, safe, shake = 0, hint;
+  let best = 0, sound = true, ac;
+  try { best = +localStorage.getItem('lektuvelis-rekordas') || 0; } catch (e) {}
+  const keys = new Set();
+  let ptr = null, firing = false;
+
+  function resize() {
+    const d = Math.min(devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    cv.width = W*d; cv.height = H*d; g.setTransform(d,0,0,d,0,0); g.imageSmoothingEnabled = false;
+    P = Math.min(W, H) < 480 ? 3 : 4;
+    if (H < 420) P = 2.5;
+    floorY = H - P*10;
+    clouds = Array.from({length:6}, (_, i) => ({x:W*(i+Math.random())/5, y:rnd(.06, .62)*H, k:rnd(.6, 1.2)}));
+    if (ship) { ship.x = clamp(ship.x, 0, W*.7); ship.y = clamp(ship.y, 0, floorY); }
+  }
+  const pw = () => 16*P, ph = () => 8*P;
+  const flow = () => Math.max(190, Math.min(400, W*.32)) * Math.min(2, 1 + t*.011);
+
+  function beep(f1, f2, len, type = 'square', vol = .05) {
+    if (!sound) return;
+    try {
+      ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+      if (ac.state === 'suspended') ac.resume();
+      const o = ac.createOscillator(), v = ac.createGain(), n = ac.currentTime;
+      o.type = type; o.frequency.setValueAtTime(f1, n); o.frequency.exponentialRampToValueAtTime(f2, n+len);
+      v.gain.setValueAtTime(vol, n); v.gain.exponentialRampToValueAtTime(.001, n+len);
+      o.connect(v).connect(ac.destination); o.start(n); o.stop(n+len);
+    } catch (e) {}
+  }
+
+  function start() {
+    $('panel').hidden = true; $('panel').style.display = 'none'; $('hud').hidden = false;
+    state = 'play'; t = 0; score = 0; lives = 3; cool = 0; spawnIn = .8; giftIn = 12; triple = 0; safe = 1.5; hint = 6;
+    rocks = []; shots = []; gifts = []; dust = []; keys.clear(); ptr = null; firing = false;
+    ship = {x:W*.12, y:H*.45, vx:0, vy:0, tilt:0};
+    if (document.activeElement) document.activeElement.blur();
+    cv.style.cursor = 'crosshair';
+    beep(300, 700, .2);
+  }
+  function show(title, msg, play) {
+    $('panel').classList.toggle('result', state === 'over');
+    $('title').textContent = title; $('msg').textContent = msg; $('play').textContent = play;
+    $('exit').hidden = false; $('hud').hidden = true; $('panel').hidden = false; $('panel').style.display = ''; cv.style.cursor = '';
+  }
+  function over() {
+    state = 'over'; firing = false; gifts = []; shots = [];
+    const s = Math.floor(score), rec = s > best;
+    if (rec) { best = s; try { localStorage.setItem('lektuvelis-rekordas', s); } catch (e) {} }
+    boom(ship.x+pw()/2, ship.y+ph()/2, 40, RED); beep(300, 40, .7, 'sawtooth', .1);
+    setTimeout(() => {
+      if (state !== 'over') return;
+      show('Žaidimas baigtas', 'Taškai: ' + s + (rec ? '. Naujas rekordas!' : '. Rekordas: ' + best + '.'), 'Dar kartą');
+      setTimeout(() => { if (state === 'over') $('play').focus({preventScroll:true}); }, 400);
+    }, 900);
+  }
+  function leave() {
+    window.close();
+    // Naršyklės dažniausiai leidžia užsidaryti tik skirtukui, kurį atidarė kita svetainė.
+    setTimeout(() => {
+      state = 'idle'; rocks = []; shots = []; gifts = []; dust = [];
+      show('Iki pasimatymo!', matchMedia('(pointer: coarse)').matches ? 'Skirtuką galite uždaryti naršyklės skirtukų lange.'
+        : 'Skirtuką uždarysite paspaudę ' + (/Mac/.test(navigator.platform) ? '⌘ W' : 'Ctrl + W') + '.', 'Dar pažaisti');
+      $('exit').hidden = true;
+    }, 250);
+  }
+
+  // ---------- žaidimo eiga ----------
+  function addRock(size, x, y, vx, vy) {
+    const s = SIZES[size];
+    rocks.push({size, x, y, vx, vy, r:s.n*P/2, hp:s.hp, img:rockSprite(s.n), hit:0});
+  }
+  function boom(x, y, n, col) {
+    for (let i = 0; i < n; i++) {
+      const a = rnd(0, 6.28), v = rnd(40, 300);
+      dust.push({x, y, vx:Math.cos(a)*v, vy:Math.sin(a)*v, t:rnd(.3, .8), col:Math.random() < .3 ? '#f2a51f' : col, s:Math.random() < .4 ? 2 : 1});
+    }
+  }
+  function breakRock(r) {
+    r.dead = true; score += SIZES[r.size].pts;
+    boom(r.x, r.y, 6*r.size, INK); beep(220/r.size + 60, 40, .16, 'square', .06);
+    if (r.size > 1) for (const s of [-1, 1]) addRock(r.size-1, r.x, r.y + s*r.r*.4, r.vx*rnd(.85, 1.1), s*rnd(50, 130));
+  }
+  function hurt() {
+    lives--; safe = 2; shake = 1; triple = 0;
+    if (lives <= 0) return over();
+    boom(ship.x+pw()/2, ship.y+ph()/2, 14, RED); beep(200, 60, .3, 'sawtooth', .1);
+  }
+
+  function step(dt) {
+    t += dt; score += dt*5; hint -= dt; safe -= dt; triple -= dt;
+    const ox = ship.x, oy = ship.y;
+    const kx = (keys.has('ArrowRight')||keys.has('KeyD')) - (keys.has('ArrowLeft')||keys.has('KeyA'));
+    const ky = (keys.has('ArrowDown')||keys.has('KeyS')) - (keys.has('ArrowUp')||keys.has('KeyW'));
+    if (kx || ky) ptr = null;
+    if (ptr) {
+      ship.x += (ptr.x-ship.x)*Math.min(1, dt*13); ship.y += (ptr.y-ship.y)*Math.min(1, dt*13);
+    } else {
+      const v = Math.max(330, H*.62), e = Math.min(1, dt*12);
+      ship.vx += (kx*v-ship.vx)*e; ship.vy += (ky*v-ship.vy)*e;
+      ship.x += ship.vx*dt; ship.y += ship.vy*dt;
+    }
+    ship.x = clamp(ship.x, 6, W*.65 - pw()); ship.y = clamp(ship.y, P*2, floorY - ph() - P);
+    ship.tilt += (clamp((ship.y-oy)/dt/1500, -.28, .28) - ship.tilt)*Math.min(1, dt*10);
+
+    cool -= dt;
+    if ((firing || keys.has('Space')) && cool <= 0) {
+      cool = .17;
+      for (const a of triple > 0 ? [-150, 0, 150] : [0]) shots.push({x:ship.x+pw(), y:ship.y+ph()*.55, vy:a});
+      beep(900, 350, .07, 'square', .025);
+    }
+    for (const s of shots) { s.px = s.x; s.x += 950*dt; s.y += s.vy*dt; }
+
+    if ((spawnIn -= dt) <= 0) {
+      const m = Math.random(), size = m < .4 ? 1 : m < .8 || t < 8 ? 2 : 3, r = SIZES[size].n*P/2;
+      // dalis uolų taikosi į lėktuvėlį, kad nepavyktų pratūnoti vienoje vietoje
+      const y = Math.random() < .35 ? ship.y+ph()/2 : rnd(r, floorY-r);
+      addRock(size, W+r+10, clamp(y, r, floorY-r), -flow()*rnd(.8, 1.3), rnd(-35, 35));
+      spawnIn = Math.max(.34, 1.1 - t*.011) * rnd(.7, 1.3);
+    }
+    if ((giftIn -= dt) <= 0) {
+      giftIn = rnd(14, 20);
+      gifts.push({x:W+30, y:rnd(.15, .75)*floorY, life:lives < 3 && Math.random() < .5, a:rnd(0, 6)});
+    }
+
+    for (const r of rocks) {
+      r.x += r.vx*dt; r.y += r.vy*dt; r.hit -= dt;
+      if (r.y < r.r && r.vy < 0 || r.y > floorY-r.r && r.vy > 0) r.vy *= -1;
+    }
+    for (const r of [...rocks]) {
+      for (const s of shots) if (!s.dead && !r.dead && Math.abs(s.y-r.y) < r.r+P && s.x+P*4 > r.x-r.r && s.px < r.x+r.r) {
+        s.dead = true; r.hit = .07; boom(s.x, s.y, 2, MID);
+        if (--r.hp <= 0) breakRock(r);
+      }
+      if (!r.dead && safe <= 0 && state === 'play') {
+        const nx = clamp(r.x, ship.x+P*2, ship.x+pw()-P*2), ny = clamp(r.y, ship.y+P*1.5, ship.y+ph()-P*1.5);
+        if (Math.hypot(r.x-nx, r.y-ny) < r.r*.85) { breakRock(r); hurt(); }
+      }
+    }
+    for (const f of gifts) {
+      f.x -= flow()*.6*dt; f.a += dt*3; f.y += Math.sin(f.a)*30*dt;
+      if (f.x < ship.x+pw() && f.x+9*P > ship.x && f.y < ship.y+ph() && f.y+7*P > ship.y) {
+        f.dead = true; beep(500, 1200, .25, 'triangle', .12);
+        if (f.life) lives = Math.min(3, lives+1); else triple = 8;
+      }
+    }
+  }
+
+  // ---------- piešimas ----------
+  function img(s, x, y, k = 1) { g.drawImage(s, Math.round(x), Math.round(y), s.width*P*k, s.height*P*k); }
+  function plane(x, y, tilt) {
+    g.save(); g.translate(Math.round(x+pw()/2), Math.round(y+ph()/2)); g.rotate(tilt);
+    g.drawImage(PLANE, -pw()/2, -ph()/2, pw(), ph());
+    const h = Math.floor(last/45) % 2 ? 7 : 3;                 // propeleris
+    g.fillStyle = MID; g.fillRect(pw()/2, (4.5-h/2)*P - ph()/2, P, h*P);
+    g.restore();
+  }
+  function draw() {
+    g.clearRect(0, 0, W, H);
+    g.save();
+    if (shake > 0) g.translate(Math.sin(shake*60)*shake*7, 0);
+    if (state === 'play') g.globalAlpha = 1; else g.globalAlpha = .6;
+    for (const c of clouds) img(CLOUD, c.x, c.y, c.k);
+    g.globalAlpha = 1;
+
+    g.fillStyle = INK; g.fillRect(-20, floorY, W+40, P*.75);   // žemė
+    g.fillStyle = MID;
+    for (let i = Math.floor(scroll/28); i*28 < scroll+W+28; i++) {
+      const k = (i*7919 % 13 + 13) % 13;
+      g.fillRect(i*28-scroll+k, floorY+P*(2+k%5), P*(1+k%4), P*.75);
+      if (k === 4) { g.fillStyle = INK; g.fillRect(i*28-scroll, floorY-P*3, P, P*3); g.fillRect(i*28-scroll+P*2, floorY-P*2, P, P*2); g.fillStyle = MID; }
+    }
+
+    for (const r of rocks) { if (r.hit > 0) g.globalAlpha = .45; img(r.img, r.x-r.r, r.y-r.r); g.globalAlpha = 1; }
+    for (const f of gifts) img(f.life ? LIFE : TRIPLE, f.x, f.y);
+    g.fillStyle = RED; for (const s of shots) g.fillRect(s.x, s.y-P/2, P*4, P);
+    for (const d of dust) { g.fillStyle = d.col; g.fillRect(d.x, d.y, P*d.s, P*d.s); }
+
+    if (state === 'play' && (safe <= 0 || Math.floor(last/90) % 2)) plane(ship.x, ship.y, ship.tilt);
+    if (state === 'idle') {
+      const a = last/1000; plane((a*110 % (W+pw()*3)) - pw()*2, H*.13 + Math.sin(a*1.6)*H*.03, Math.cos(a*1.6)*.08);
+    }
+    g.restore();
+
+    if (state !== 'idle' && $('panel').hidden) {
+      for (let i = 0; i < lives; i++) img(HEART, 16+i*P*6.5, 18);
+      g.fillStyle = INK; g.textAlign = 'left'; g.textBaseline = 'top';
+      g.font = '800 26px ui-monospace,Consolas,Menlo,monospace';
+      g.fillText(String(Math.floor(score)).padStart(5, '0'), 16, 18+P*7);
+      if (triple > 0) { g.fillStyle = '#f2a51f'; g.fillRect(16, 26+P*7+24, 80*triple/8, 6); }
+      if (hint > 0 && state === 'play') {
+        g.globalAlpha = Math.min(1, hint); g.fillStyle = INK; g.textAlign = 'center';
+        g.font = '600 ' + (W < 600 ? 16 : 19) + 'px system-ui,sans-serif';
+        const m = matchMedia('(pointer: coarse)').matches ? ['Vedžiokite pirštu: lėktuvėlis skris ir šaudys'] :
+          W < 700 ? ['Skriskite pele arba rodyklėmis', 'Šaudykite pelės mygtuku arba tarpu'] :
+          ['Skriskite pele arba rodyklėmis, šaudykite laikydami pelės mygtuką arba tarpą'];
+        m.forEach((s, i) => g.fillText(s, W/2, floorY - 34 - (m.length-1-i)*26)); g.globalAlpha = 1;
+      }
+    }
+  }
+
+  function frame(now) {
+    const dt = clamp((now-last)/1000, .001, .033); last = now;
+    if (state === 'play') step(dt);
+    else for (const r of rocks) r.x += r.vx*1.5*dt;
+    const v = state === 'play' ? flow() : 110;
+    scroll += v*dt;
+    for (const c of clouds) { c.x -= v*.15*c.k*dt; if (c.x < -CLOUD.width*P*1.3) { c.x = W+rnd(10, 120); c.y = rnd(.06, .62)*H; } }
+    for (const d of dust) { d.x += d.vx*dt; d.y += d.vy*dt; d.vy += 260*dt; d.t -= dt; }
+    shake = Math.max(0, shake-dt*2.5);
+    rocks = rocks.filter(r => !r.dead && r.x > -r.r*2); shots = shots.filter(s => !s.dead && s.x < W+20);
+    gifts = gifts.filter(f => !f.dead && f.x > -60); dust = dust.filter(d => d.t > 0);
+    draw(); requestAnimationFrame(frame);
+  }
+
+  // ---------- valdymas ----------
+  let grab = null;
+  cv.addEventListener('pointerdown', e => {
+    if (state !== 'play' || e.button) return;
+    e.preventDefault(); firing = true;
+    try { cv.setPointerCapture(e.pointerId); } catch (x) {}
+    if (e.pointerType !== 'mouse') { grab = {id:e.pointerId, x:e.clientX-ship.x, y:e.clientY-ship.y}; ptr = {x:ship.x, y:ship.y}; }
+  });
+  cv.addEventListener('pointermove', e => {
+    if (state !== 'play') return;
+    if (e.pointerType === 'mouse') ptr = {x:e.clientX-pw()/2, y:e.clientY-ph()/2};
+    else if (grab && grab.id === e.pointerId) {
+      ptr = {x:clamp(e.clientX-grab.x, 6, W*.65-pw()), y:clamp(e.clientY-grab.y, 0, floorY-ph())};
+      grab.x = e.clientX-ptr.x; grab.y = e.clientY-ptr.y;      // pasiekus kraštą pirštas „neprasprūsta“
+    }
+  });
+  const release = () => { firing = false; grab = null; };
+  cv.addEventListener('pointerup', release); cv.addEventListener('pointercancel', release);
+  addEventListener('blur', () => { release(); keys.clear(); });
+  addEventListener('keydown', e => {
+    if (state !== 'play' || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target.tagName === 'BUTTON' && e.code === 'Space') return;
+    if (/^(Arrow|Space$|Key[WASD]$)/.test(e.code)) { e.preventDefault(); keys.add(e.code); }
+  });
+  addEventListener('keyup', e => keys.delete(e.code));
+  $('play').onclick = start;
+  $('exit').onclick = $('quit').onclick = leave;
+  $('mute').onclick = e => { sound = !sound; e.target.textContent = 'Garsas: ' + (sound ? 'yra' : 'nėra'); e.target.blur(); };
+  addEventListener('resize', resize);
+
+  resize(); requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
